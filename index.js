@@ -52,16 +52,17 @@ function escapeHtml(str) {
         .replace(/'/g, '&#39;');
 }
 
-function isFocusInsidePluginInput() {
+function isFocusInsidePluginInput(containerEl = null) {
     const active = document.activeElement;
     if (!active) return false;
     const isInput = active.tagName === 'INPUT' || active.tagName === 'TEXTAREA';
     if (!isInput) return false;
+    if (containerEl) return containerEl.contains(active);
     return Boolean(active.closest('.pp-detail-box, .pp-card-tags-wrap, .pp-tag-filter-bar'));
 }
 
 /* =========================================================
- * DOM 选择器兼容层 (适配 SillyTavern 1.18 ~ 1.19+)
+ * DOM 选择器兼容层 (仅匹配直接子卡片，避免重复嵌套)
  * ========================================================= */
 
 function getPersonaListContainer() {
@@ -72,7 +73,10 @@ function getPersonaListContainer() {
 function getPersonaCardElements() {
     const container = getPersonaListContainer();
     if (!container) return [];
-    return Array.from(container.querySelectorAll('.avatar-container, .persona_management_item, [imgfile], [data-avatar-id]'));
+    return Array.from(container.children).filter(el =>
+        el.classList.contains('avatar-container')
+        || el.classList.contains('persona_management_item')
+    );
 }
 
 function getCardAvatarId(card) {
@@ -82,6 +86,12 @@ function getCardAvatarId(card) {
         || card.dataset?.avatarId
         || card.getAttribute('data-avatar');
     if (direct) return direct;
+
+    const innerWithAttr = card.querySelector('[imgfile], [data-avatar-id]');
+    if (innerWithAttr) {
+        const innerId = innerWithAttr.getAttribute('imgfile') || innerWithAttr.getAttribute('data-avatar-id');
+        if (innerId) return innerId;
+    }
 
     const img = card.querySelector('img');
     if (img?.src) {
@@ -108,7 +118,7 @@ function getPersonaDescriptionEl() {
 function getCurrentMainPersonaId() {
     const container = getPersonaListContainer();
     if (container) {
-        const selected = container.querySelector('.avatar-container.selected, .persona_management_item.selected, .selected[imgfile], .selected[data-avatar-id]');
+        const selected = container.querySelector('.avatar-container.selected, .persona_management_item.selected');
         const id = getCardAvatarId(selected);
         if (id) return id;
     }
@@ -136,9 +146,6 @@ function getPersonaDisplayName(avatarId) {
     return avatarId.replace(/\.[^/.]+$/, '');
 }
 
-/**
- * 跟随当前激活的主人设，自动把勾选的次设定注入 Prompt
- */
 function refreshSubPersonaPrompt() {
     const s = getSettings();
     const mainId = getCurrentMainPersonaId();
@@ -162,7 +169,7 @@ function refreshSubPersonaPrompt() {
 }
 
 /* =========================================================
- * 标签逻辑（支持单个移除 + 全局彻底删除）
+ * 标签逻辑
  * ========================================================= */
 
 function addTagToPersona(avatarId, rawTag) {
@@ -211,6 +218,9 @@ function createTagCombobox(avatarId, isCompact = false) {
     const wrap = document.createElement('div');
     wrap.className = `pp-combobox-wrap ${isCompact ? 'pp-compact' : ''}`;
 
+    const row = document.createElement('div');
+    row.className = 'pp-combobox-row';
+
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'pp-combobox-input';
@@ -228,17 +238,24 @@ function createTagCombobox(avatarId, isCompact = false) {
     function renderDropdown() {
         const s = getSettings();
         const existing = s.tags[avatarId] || [];
+        // 兼容旧数据：如果 tags 里有但 globalTags 漏掉的标签，也合并进来显示
+        const allTags = Array.from(new Set([
+            ...(s.globalTags || []),
+            ...Object.values(s.tags || {}).flat(),
+        ]));
+        s.globalTags = allTags;
+
         menu.innerHTML = '';
 
-        if (s.globalTags.length === 0) {
+        if (allTags.length === 0) {
             const empty = document.createElement('div');
             empty.className = 'pp-dropdown-empty';
-            empty.textContent = '暂无历史标签，请直接输入回车';
+            empty.textContent = '暂无写过的标签，请先输入回车添加';
             menu.appendChild(empty);
             return;
         }
 
-        for (const tag of s.globalTags) {
+        for (const tag of allTags) {
             const alreadyAdded = existing.includes(tag);
             const item = document.createElement('div');
             item.className = 'pp-dropdown-item';
@@ -246,10 +263,11 @@ function createTagCombobox(avatarId, isCompact = false) {
                 <span>${escapeHtml(tag)}</span>
                 <span class="pp-dropdown-item-actions">
                     <span class="pp-dropdown-item-meta">${alreadyAdded ? '已添加' : '+ 添加'}</span>
-                    <span class="pp-dropdown-del" title="彻底删除此标签">🗑</span>
+                    <span class="pp-dropdown-del" title="彻底删除此标签">删除</span>
                 </span>
             `;
 
+            item.addEventListener('pointerdown', (e) => e.stopPropagation());
             item.addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (e.target.classList.contains('pp-dropdown-del')) {
@@ -268,6 +286,7 @@ function createTagCombobox(avatarId, isCompact = false) {
 
     input.addEventListener('click', (e) => e.stopPropagation());
     input.addEventListener('pointerdown', (e) => e.stopPropagation());
+    input.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
 
     function handleEnterSubmit(e) {
         if (e.key === 'Enter' && !e.isComposing) {
@@ -290,7 +309,9 @@ function createTagCombobox(avatarId, isCompact = false) {
     });
 
     arrow.addEventListener('pointerdown', (e) => e.stopPropagation());
+    arrow.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
     arrow.addEventListener('click', (e) => {
+        e.preventDefault();
         e.stopPropagation();
         const isOpen = menu.classList.contains('open');
         closeAllDropdowns();
@@ -300,8 +321,9 @@ function createTagCombobox(avatarId, isCompact = false) {
         }
     });
 
-    wrap.appendChild(input);
-    wrap.appendChild(arrow);
+    row.appendChild(input);
+    row.appendChild(arrow);
+    wrap.appendChild(row);
     wrap.appendChild(menu);
     return wrap;
 }
@@ -327,6 +349,11 @@ function renderFilterBar() {
     }
 
     const s = getSettings();
+    const allTags = Array.from(new Set([
+        ...(s.globalTags || []),
+        ...Object.values(s.tags || {}).flat(),
+    ]));
+    s.globalTags = allTags;
     const active = s.activeFilterTags || [];
 
     bar.innerHTML = '<span class="pp-filter-label">☆ 标签筛选:</span>';
@@ -357,16 +384,12 @@ function renderFilterBar() {
     });
     bar.appendChild(untaggedChip);
 
-    for (const tag of s.globalTags) {
+    // 筛选栏纯做筛选，不放 ×，避免手机误触删掉标签
+    for (const tag of allTags) {
         const chip = document.createElement('span');
         chip.className = `pp-filter-chip ${active.includes(tag) ? 'active' : ''}`;
-        chip.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-tag-remove" title="删除此全局标签">×</span>`;
-        chip.addEventListener('click', (e) => {
-            if (e.target.classList.contains('pp-tag-remove')) {
-                e.stopPropagation();
-                deleteGlobalTag(tag);
-                return;
-            }
+        chip.textContent = tag;
+        chip.addEventListener('click', () => {
             let next = active.filter(t => t !== '__UNTAGGED__');
             if (next.includes(tag)) {
                 next = next.filter(t => t !== tag);
@@ -438,26 +461,27 @@ function renderCardTagChipsInto(wrap, avatarId, onReRender) {
     const s = getSettings();
     const wasInputOpen = wrap.dataset.inputOpen === 'true';
 
-    const activeInWrap = document.activeElement && wrap.contains(document.activeElement);
-    let chipsContainer = wrap.querySelector('.pp-card-chips-inner');
-    if (activeInWrap && chipsContainer) {
-        chipsContainer.innerHTML = '';
-        const cardTags = s.tags[avatarId] || [];
-        for (const tag of cardTags) {
-            const chip = document.createElement('span');
-            chip.className = 'pp-tag-chip';
-            chip.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-tag-remove" title="移除标签">×</span>`;
-            chip.querySelector('.pp-tag-remove').addEventListener('click', (e) => {
-                e.stopPropagation();
-                removeTagFromPersona(avatarId, tag);
-            });
-            chipsContainer.appendChild(chip);
+    if (isFocusInsidePluginInput(wrap)) {
+        const chipsContainer = wrap.querySelector('.pp-card-chips-inner');
+        if (chipsContainer) {
+            chipsContainer.innerHTML = '';
+            const cardTags = s.tags[avatarId] || [];
+            for (const tag of cardTags) {
+                const chip = document.createElement('span');
+                chip.className = 'pp-tag-chip';
+                chip.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-tag-remove" title="移除标签">×</span>`;
+                chip.querySelector('.pp-tag-remove').addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    removeTagFromPersona(avatarId, tag);
+                });
+                chipsContainer.appendChild(chip);
+            }
+            return;
         }
-        return;
     }
 
     wrap.innerHTML = '';
-    chipsContainer = document.createElement('span');
+    const chipsContainer = document.createElement('span');
     chipsContainer.className = 'pp-card-chips-inner';
     chipsContainer.style.cssText = 'display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center;';
 
@@ -466,7 +490,9 @@ function renderCardTagChipsInto(wrap, avatarId, onReRender) {
         const chip = document.createElement('span');
         chip.className = 'pp-tag-chip';
         chip.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-tag-remove" title="移除标签">×</span>`;
+        chip.querySelector('.pp-tag-remove').addEventListener('pointerdown', (e) => e.stopPropagation());
         chip.querySelector('.pp-tag-remove').addEventListener('click', (e) => {
+            e.preventDefault();
             e.stopPropagation();
             removeTagFromPersona(avatarId, tag);
         });
@@ -479,6 +505,7 @@ function renderCardTagChipsInto(wrap, avatarId, onReRender) {
     addBtn.textContent = wasInputOpen ? '−' : '+';
     addBtn.title = '在此人设添加标签';
     addBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    addBtn.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
     addBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -504,10 +531,19 @@ function renderCardsTags() {
         const avatarId = getCardAvatarId(card);
         if (!avatarId) return;
 
-        let wrap = card.querySelector('.pp-card-tags-wrap');
+        // 先清理历史可能误插到内部子元素上的多余容器
+        card.querySelectorAll('.pp-card-tags-wrap').forEach(el => {
+            if (el.parentElement !== card) el.remove();
+        });
+
+        let wrap = Array.from(card.children).find(el => el.classList.contains('pp-card-tags-wrap'));
         if (!wrap) {
             wrap = document.createElement('div');
             wrap.className = 'pp-card-tags-wrap';
+            // 阻止卡片内标签区的点击冒泡到 ST 原版卡片点击事件
+            wrap.addEventListener('pointerdown', (e) => e.stopPropagation());
+            wrap.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
+            wrap.addEventListener('click', (e) => e.stopPropagation());
             card.appendChild(wrap);
         }
 
@@ -536,7 +572,7 @@ function syncAllTagViews() {
 }
 
 /* =========================================================
- * 详情页渲染：标签管理 + 次设定管理（跟随酒馆原生主人设绑定）
+ * 详情页渲染：标签管理 + 次设定管理
  * ========================================================= */
 
 function renderDetailTagChipsOnly(listWrap, mainId) {
@@ -569,12 +605,11 @@ function renderDetailTagsBox() {
     const mainId = getCurrentMainPersonaId();
     const existingBox = document.getElementById('pp-detail-tags-box');
 
-    if (existingBox && document.activeElement && existingBox.contains(document.activeElement)) {
-        if (existingBox.dataset.mainId === mainId) {
-            const listWrap = existingBox.querySelector('.pp-detail-tags-list');
-            if (listWrap) renderDetailTagChipsOnly(listWrap, mainId);
-            return;
-        }
+    // 只有当焦点在 INPUT/TEXTAREA 且主人设没变时，才仅局部刷新标签胶囊
+    if (existingBox && isFocusInsidePluginInput(existingBox) && existingBox.dataset.mainId === mainId) {
+        const listWrap = existingBox.querySelector('.pp-detail-tags-list');
+        if (listWrap) renderDetailTagChipsOnly(listWrap, mainId);
+        return;
     }
 
     let box = existingBox;
@@ -639,7 +674,8 @@ function renderSubPersonasBox() {
     if (!descEl || !descEl.parentNode) return;
 
     const existingBox = document.getElementById('pp-subpersona-box');
-    if (existingBox && document.activeElement && existingBox.contains(document.activeElement)) {
+    // 只在用户正在输入框/文本框打字时跳过重绘，点击「删除/编辑」按钮必须正常重绘
+    if (existingBox && isFocusInsidePluginInput(existingBox)) {
         return;
     }
 
@@ -659,8 +695,6 @@ function renderSubPersonasBox() {
     box.style.display = 'block';
 
     const s = getSettings();
-    const subList = s.subPersonas[mainId] || [];
-    const activeIds = s.activeSubs[mainId] || [];
 
     box.innerHTML = `
         <div class="pp-detail-header">
@@ -670,8 +704,10 @@ function renderSubPersonasBox() {
 
         <div class="pp-sub-form" id="pp-sub-form">
             <div class="pp-combobox-wrap">
-                <input type="text" id="pp-sub-name-input" class="pp-combobox-input" placeholder="次设定名称，或点▼选择已有" />
-                <span class="pp-combobox-arrow" id="pp-sub-template-arrow" title="从写过的次设定中选择填充或删除">▼</span>
+                <div class="pp-combobox-row">
+                    <input type="text" id="pp-sub-name-input" class="pp-combobox-input" placeholder="次设定名称，或点▼选择已有" />
+                    <span class="pp-combobox-arrow" id="pp-sub-template-arrow" title="从写过的次设定中选择填充或删除">▼</span>
+                </div>
                 <div class="pp-dropdown-menu" id="pp-sub-template-menu"></div>
             </div>
             <textarea id="pp-sub-content-input" class="pp-sub-textarea" placeholder="写下补充设定（不会修改主人设本身）..."></textarea>
@@ -758,7 +794,7 @@ function renderSubPersonasBox() {
                 <span>${escapeHtml(tpl.name)}</span>
                 <span class="pp-dropdown-item-actions">
                     <span class="pp-dropdown-item-meta">[${escapeHtml(tpl.ownerName)}]</span>
-                    <span class="pp-dropdown-del" title="删除此条次设定">🗑</span>
+                    <span class="pp-dropdown-del" title="删除此条次设定">删除</span>
                 </span>
             `;
             item.title = tpl.content;
@@ -769,7 +805,7 @@ function renderSubPersonasBox() {
                     renderTemplateDropdown();
                     if (tpl.ownerId === mainId) {
                         const listWrapEl = box.querySelector('#pp-sub-list');
-                        if (listWrapEl) renderSubListItems(listWrapEl, mainId);
+                        if (listWrapEl) renderSubListItems(listWrapEl, mainId, formEl, nameInput, contentInput);
                     }
                     return;
                 }
@@ -834,7 +870,12 @@ function renderSubListItems(listWrap, mainId, formEl, nameInput, contentInput) {
             }
             saveSettings();
             refreshSubPersonaPrompt();
-            renderSubPersonasBox();
+            isRendering = true;
+            try {
+                renderSubPersonasBox();
+            } finally {
+                setTimeout(() => { isRendering = false; }, 50);
+            }
         });
 
         itemEl.querySelector('.pp-edit-sub').addEventListener('click', () => {
@@ -848,7 +889,12 @@ function renderSubListItems(listWrap, mainId, formEl, nameInput, contentInput) {
 
         itemEl.querySelector('.pp-del-sub').addEventListener('click', () => {
             deleteSubPersona(mainId, sub.id);
-            renderSubPersonasBox();
+            isRendering = true;
+            try {
+                renderSubPersonasBox();
+            } finally {
+                setTimeout(() => { isRendering = false; }, 50);
+            }
         });
 
         listWrap.appendChild(itemEl);
@@ -904,7 +950,7 @@ jQuery(async () => {
     document.addEventListener('click', (e) => {
         if (e.target.closest('.pp-card-tags-wrap, .pp-detail-box, .pp-tag-filter-bar, .pp-filter-empty-hint')) return;
 
-        const card = e.target.closest('#user_avatar_block .avatar-container, #user_persona_list .persona_management_item, #persona-management-button');
+        const card = e.target.closest('#user_avatar_block > .avatar-container, #user_persona_list > .persona_management_item, #persona-management-button');
         if (card) {
             setTimeout(() => {
                 refreshSubPersonaPrompt();
@@ -913,7 +959,6 @@ jQuery(async () => {
         }
     });
 
-    // 切入新聊天/角色时，酒馆原生锁会自动切好主人设，插件只需延迟一点读取当前主人设并注入对应的次设定
     eventSource.on(event_types.CHAT_CHANGED, () => {
         setTimeout(() => {
             refreshSubPersonaPrompt();
