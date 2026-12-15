@@ -14,9 +14,3 @@
 3. **捆绑主人设锁定 Char / Chat**
    - 每条次设定均可一键绑定到 **当前角色（Char）** 或 **当前聊天（Chat）**，绑定时默认自动带上所属的**主人设**。
    - 下次切换进该角色或该聊天时，插件会自动切回对应的主人设，并将绑定的次设定注入 Prompt（`Chat` 级绑定优先于 `Char` 级绑定）。
-
-## 安装方法
-
-1. 将解压后的 `SillyTavern-PersonaPlus` 文件夹放入 SillyTavern 目录下的：
-   `public/scripts/extensions/third-party/SillyTavern-PersonaPlus`
-2. 重启 SillyTavern 或刷新网页即可在扩展中生效。
