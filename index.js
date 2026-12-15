@@ -13,13 +13,15 @@ const PROMPT_KEY = 'persona_plus_sub_prompt';
 const DEFAULT_SETTINGS = {
     tags: {},           // { [avatarId]: string[] }
     globalTags: [],     // string[]
-    subPersonas: {},    // { [avatarId]: Array<{ id: string, name: string, content: string, updatedAt: number }> }
-    activeSubs: {},     // { [avatarId]: string[] }
+    subLibrary: [],     // Array<{ id: string, name: string, content: string, ownerName: string, updatedAt: number }>
+    defaultSubMap: {},  // { [mainPersonaId]: Array<{ id: string, templateId?: string, name: string, content: string }> }
+    charSubMap: {},     // { [charAvatar]: { [mainPersonaId]: Array<{ id: string, templateId?: string, name: string, content: string }> } }
     activeFilterTags: [], // string[] | ['__UNTAGGED__']
 };
 
 let isRendering = false;
 let editingSubId = null;
+let selectedTemplateId = null;
 let renderTimer = null;
 
 function getSettings() {
@@ -32,6 +34,36 @@ function getSettings() {
             s[key] = structuredClone(DEFAULT_SETTINGS[key]);
         }
     }
+
+    // 兼容迁移旧版 subPersonas / activeSubs 数据到 subLibrary + defaultSubMap
+    if (s.subPersonas && Object.keys(s.subPersonas).length > 0 && s.subLibrary.length === 0) {
+        for (const [ownerId, list] of Object.entries(s.subPersonas)) {
+            const ownerName = getPersonaDisplayName(ownerId);
+            for (const item of list) {
+                s.subLibrary.push({
+                    id: item.id,
+                    name: item.name,
+                    content: item.content,
+                    ownerName,
+                    updatedAt: item.updatedAt || Date.now(),
+                });
+                const wasActive = (s.activeSubs?.[ownerId] || []).includes(item.id);
+                if (wasActive) {
+                    if (!s.defaultSubMap[ownerId]) s.defaultSubMap[ownerId] = [];
+                    s.defaultSubMap[ownerId].push({
+                        id: item.id,
+                        templateId: item.id,
+                        name: item.name,
+                        content: item.content,
+                    });
+                }
+            }
+        }
+        delete s.subPersonas;
+        delete s.activeSubs;
+        saveSettings();
+    }
+
     return s;
 }
 
@@ -39,8 +71,8 @@ function saveSettings() {
     saveSettingsDebounced();
 }
 
-function generateId() {
-    return 'sub_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+function generateId(prefix = 'sub_') {
+    return prefix + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
 }
 
 function escapeHtml(str) {
@@ -62,7 +94,7 @@ function isFocusInsidePluginInput(containerEl = null) {
 }
 
 /* =========================================================
- * DOM 选择器兼容层 (仅匹配直接子卡片，避免重复嵌套)
+ * DOM 选择器兼容层
  * ========================================================= */
 
 function getPersonaListContainer() {
@@ -146,18 +178,53 @@ function getPersonaDisplayName(avatarId) {
     return avatarId.replace(/\.[^/.]+$/, '');
 }
 
-function refreshSubPersonaPrompt() {
+function getCurrentCharContext() {
+    const ctx = getContext();
+    if (ctx?.characterId !== undefined && ctx?.characters?.[ctx.characterId]) {
+        const ch = ctx.characters[ctx.characterId];
+        return {
+            avatar: ch.avatar || '',
+            name: ch.name || '',
+        };
+    }
+    return { avatar: '', name: '' };
+}
+
+/**
+ * 获取当前生效的次设定列表（按当前角色独立；未进角色时读取默认列表）
+ */
+function getActiveSubList(mainId) {
+    if (!mainId) return [];
     const s = getSettings();
+    const { avatar: charAvatar } = getCurrentCharContext();
+    if (charAvatar) {
+        return s.charSubMap?.[charAvatar]?.[mainId] || [];
+    }
+    return s.defaultSubMap?.[mainId] || [];
+}
+
+function setActiveSubList(mainId, list) {
+    if (!mainId) return;
+    const s = getSettings();
+    const { avatar: charAvatar } = getCurrentCharContext();
+    if (charAvatar) {
+        if (!s.charSubMap[charAvatar]) s.charSubMap[charAvatar] = {};
+        s.charSubMap[charAvatar][mainId] = list;
+    } else {
+        s.defaultSubMap[mainId] = list;
+    }
+}
+
+function refreshSubPersonaPrompt() {
     const mainId = getCurrentMainPersonaId();
     if (!mainId) {
         setExtensionPrompt(PROMPT_KEY, '', extension_prompt_types.IN_PROMPT, 0);
         return;
     }
 
-    const activeIds = s.activeSubs[mainId] || [];
-    const list = s.subPersonas[mainId] || [];
+    const list = getActiveSubList(mainId);
     const activeTexts = list
-        .filter(item => activeIds.includes(item.id) && item.content?.trim())
+        .filter(item => item.content?.trim())
         .map(item => item.content.trim());
 
     if (activeTexts.length === 0) {
@@ -238,7 +305,6 @@ function createTagCombobox(avatarId, isCompact = false) {
     function renderDropdown() {
         const s = getSettings();
         const existing = s.tags[avatarId] || [];
-        // 兼容旧数据：如果 tags 里有但 globalTags 漏掉的标签，也合并进来显示
         const allTags = Array.from(new Set([
             ...(s.globalTags || []),
             ...Object.values(s.tags || {}).flat(),
@@ -384,7 +450,6 @@ function renderFilterBar() {
     });
     bar.appendChild(untaggedChip);
 
-    // 筛选栏纯做筛选，不放 ×，避免手机误触删掉标签
     for (const tag of allTags) {
         const chip = document.createElement('span');
         chip.className = `pp-filter-chip ${active.includes(tag) ? 'active' : ''}`;
@@ -411,22 +476,31 @@ function applyListFilter() {
     const items = getPersonaCardElements();
     let visibleCount = 0;
 
+    const setCardHidden = (card, hide) => {
+        card.classList.toggle('pp-card-hidden-by-filter', hide);
+        if (hide) {
+            card.style.setProperty('display', 'none', 'important');
+        } else {
+            card.style.removeProperty('display');
+        }
+    };
+
     items.forEach(card => {
         const avatarId = getCardAvatarId(card);
         if (!avatarId || active.length === 0) {
-            card.classList.remove('pp-card-hidden-by-filter');
+            setCardHidden(card, false);
             visibleCount++;
             return;
         }
         const cardTags = s.tags[avatarId] || [];
         if (active.includes('__UNTAGGED__')) {
             const hide = cardTags.length > 0;
-            card.classList.toggle('pp-card-hidden-by-filter', hide);
+            setCardHidden(card, hide);
             if (!hide) visibleCount++;
             return;
         }
         const matched = active.every(t => cardTags.includes(t));
-        card.classList.toggle('pp-card-hidden-by-filter', !matched);
+        setCardHidden(card, !matched);
         if (matched) visibleCount++;
     });
 
@@ -531,7 +605,6 @@ function renderCardsTags() {
         const avatarId = getCardAvatarId(card);
         if (!avatarId) return;
 
-        // 先清理历史可能误插到内部子元素上的多余容器
         card.querySelectorAll('.pp-card-tags-wrap').forEach(el => {
             if (el.parentElement !== card) el.remove();
         });
@@ -540,7 +613,6 @@ function renderCardsTags() {
         if (!wrap) {
             wrap = document.createElement('div');
             wrap.className = 'pp-card-tags-wrap';
-            // 阻止卡片内标签区的点击冒泡到 ST 原版卡片点击事件
             wrap.addEventListener('pointerdown', (e) => e.stopPropagation());
             wrap.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
             wrap.addEventListener('click', (e) => e.stopPropagation());
@@ -605,7 +677,6 @@ function renderDetailTagsBox() {
     const mainId = getCurrentMainPersonaId();
     const existingBox = document.getElementById('pp-detail-tags-box');
 
-    // 只有当焦点在 INPUT/TEXTAREA 且主人设没变时，才仅局部刷新标签胶囊
     if (existingBox && isFocusInsidePluginInput(existingBox) && existingBox.dataset.mainId === mainId) {
         const listWrap = existingBox.querySelector('.pp-detail-tags-list');
         if (listWrap) renderDetailTagChipsOnly(listWrap, mainId);
@@ -639,32 +710,33 @@ function renderDetailTagsBox() {
     box.appendChild(createTagCombobox(mainId, false));
 }
 
-function getAllSubPersonaTemplates() {
+/**
+ * 在三角标 ▼ 里彻底删除这条次设定（从模板库以及所有使用中移除）
+ */
+function deleteTemplateFromLibrary(templateId) {
     const s = getSettings();
-    const templates = [];
-    for (const [ownerId, list] of Object.entries(s.subPersonas || {})) {
-        const ownerName = getPersonaDisplayName(ownerId);
-        for (const sub of list) {
-            templates.push({
-                ownerId,
-                ownerName,
-                id: sub.id,
-                name: sub.name,
-                content: sub.content,
-            });
+    s.subLibrary = (s.subLibrary || []).filter(t => t.id !== templateId);
+
+    for (const [mId, list] of Object.entries(s.defaultSubMap || {})) {
+        s.defaultSubMap[mId] = list.filter(item => item.templateId !== templateId && item.id !== templateId);
+    }
+    for (const charMap of Object.values(s.charSubMap || {})) {
+        for (const [mId, list] of Object.entries(charMap)) {
+            charMap[mId] = list.filter(item => item.templateId !== templateId && item.id !== templateId);
         }
     }
-    return templates;
+
+    saveSettings();
+    refreshSubPersonaPrompt();
 }
 
-function deleteSubPersona(ownerId, subId) {
-    const s = getSettings();
-    if (s.subPersonas[ownerId]) {
-        s.subPersonas[ownerId] = s.subPersonas[ownerId].filter(x => x.id !== subId);
-    }
-    if (s.activeSubs[ownerId]) {
-        s.activeSubs[ownerId] = s.activeSubs[ownerId].filter(id => id !== subId);
-    }
+/**
+ * 下面列表里的删除：仅移除当前人设/当前角色的次设定使用，模板依然保留在 ▼ 三角标里
+ */
+function removeActiveSubUsage(mainId, subId) {
+    const current = getActiveSubList(mainId);
+    const next = current.filter(item => item.id !== subId);
+    setActiveSubList(mainId, next);
     saveSettings();
     refreshSubPersonaPrompt();
 }
@@ -674,7 +746,6 @@ function renderSubPersonasBox() {
     if (!descEl || !descEl.parentNode) return;
 
     const existingBox = document.getElementById('pp-subpersona-box');
-    // 只在用户正在输入框/文本框打字时跳过重绘，点击「删除/编辑」按钮必须正常重绘
     if (existingBox && isFocusInsidePluginInput(existingBox)) {
         return;
     }
@@ -695,10 +766,14 @@ function renderSubPersonasBox() {
     box.style.display = 'block';
 
     const s = getSettings();
+    const charCtx = getCurrentCharContext();
 
     box.innerHTML = `
         <div class="pp-detail-header">
-            <span class="pp-detail-title">✧ 次设定补充 (${escapeHtml(getPersonaDisplayName(mainId))})</span>
+            <div>
+                <div class="pp-detail-title">✧ 次设定补充 (${escapeHtml(getPersonaDisplayName(mainId))})</div>
+                <div style="font-size:11px;opacity:0.7;margin-top:2px;">${charCtx.avatar ? `当前角色：${escapeHtml(charCtx.name || charCtx.avatar)}（已自动绑定到该角色）` : '未进入角色对话（当前为默认配置）'}</div>
+            </div>
             <button type="button" class="pp-btn pp-btn-primary" id="pp-add-sub-btn">+ 新增次设定</button>
         </div>
 
@@ -706,7 +781,7 @@ function renderSubPersonasBox() {
             <div class="pp-combobox-wrap">
                 <div class="pp-combobox-row">
                     <input type="text" id="pp-sub-name-input" class="pp-combobox-input" placeholder="次设定名称，或点▼选择已有" />
-                    <span class="pp-combobox-arrow" id="pp-sub-template-arrow" title="从写过的次设定中选择填充或删除">▼</span>
+                    <span class="pp-combobox-arrow" id="pp-sub-template-arrow" title="从写过的次设定中选择或彻底删除">▼</span>
                 </div>
                 <div class="pp-dropdown-menu" id="pp-sub-template-menu"></div>
             </div>
@@ -728,6 +803,7 @@ function renderSubPersonasBox() {
 
     box.querySelector('#pp-add-sub-btn').addEventListener('click', () => {
         editingSubId = null;
+        selectedTemplateId = null;
         nameInput.value = '';
         contentInput.value = '';
         formEl.classList.toggle('open');
@@ -738,6 +814,7 @@ function renderSubPersonasBox() {
 
     box.querySelector('#pp-sub-cancel-btn').addEventListener('click', () => {
         editingSubId = null;
+        selectedTemplateId = null;
         formEl.classList.remove('open');
     });
 
@@ -748,28 +825,51 @@ function renderSubPersonasBox() {
             alert('请填写次设定名称和补充内容');
             return;
         }
-        if (!s.subPersonas[mainId]) s.subPersonas[mainId] = [];
+
+        const currentList = [...getActiveSubList(mainId)];
 
         if (editingSubId) {
-            const target = s.subPersonas[mainId].find(x => x.id === editingSubId);
+            const target = currentList.find(x => x.id === editingSubId);
             if (target) {
                 target.name = name;
                 target.content = content;
-                target.updatedAt = Date.now();
+                // 同步更新模板库里的同名/同ID记录，方便下次复用
+                if (target.templateId) {
+                    const tpl = s.subLibrary.find(t => t.id === target.templateId);
+                    if (tpl) {
+                        tpl.name = name;
+                        tpl.content = content;
+                        tpl.updatedAt = Date.now();
+                    }
+                }
             }
+            setActiveSubList(mainId, currentList);
         } else {
-            const newId = generateId();
-            s.subPersonas[mainId].push({
-                id: newId,
+            // 如果没有选现成模板，或者选了模板但修改了内容/名字，作为新模板存入 ▼ 模板库
+            let tplId = selectedTemplateId;
+            const existingTpl = tplId ? s.subLibrary.find(t => t.id === tplId) : null;
+            if (!existingTpl || existingTpl.name !== name || existingTpl.content !== content) {
+                tplId = generateId('tpl_');
+                s.subLibrary.push({
+                    id: tplId,
+                    name,
+                    content,
+                    ownerName: getPersonaDisplayName(mainId),
+                    updatedAt: Date.now(),
+                });
+            }
+
+            currentList.push({
+                id: generateId('use_'),
+                templateId: tplId,
                 name,
                 content,
-                updatedAt: Date.now(),
             });
-            if (!s.activeSubs[mainId]) s.activeSubs[mainId] = [];
-            s.activeSubs[mainId].push(newId);
+            setActiveSubList(mainId, currentList);
         }
 
         editingSubId = null;
+        selectedTemplateId = null;
         saveSettings();
         refreshSubPersonaPrompt();
         isRendering = true;
@@ -781,7 +881,7 @@ function renderSubPersonasBox() {
     });
 
     function renderTemplateDropdown() {
-        const templates = getAllSubPersonaTemplates();
+        const templates = s.subLibrary || [];
         templateMenu.innerHTML = '';
         if (templates.length === 0) {
             templateMenu.innerHTML = '<div class="pp-dropdown-empty">还没有写过任何次设定</div>';
@@ -793,22 +893,22 @@ function renderSubPersonasBox() {
             item.innerHTML = `
                 <span>${escapeHtml(tpl.name)}</span>
                 <span class="pp-dropdown-item-actions">
-                    <span class="pp-dropdown-item-meta">[${escapeHtml(tpl.ownerName)}]</span>
-                    <span class="pp-dropdown-del" title="删除此条次设定">删除</span>
+                    <span class="pp-dropdown-item-meta">[${escapeHtml(tpl.ownerName || '模板')}]</span>
+                    <span class="pp-dropdown-del" title="彻底删除此条次设定">删除</span>
                 </span>
             `;
             item.title = tpl.content;
+            item.addEventListener('pointerdown', (e) => e.stopPropagation());
             item.addEventListener('click', (ev) => {
                 ev.stopPropagation();
                 if (ev.target.classList.contains('pp-dropdown-del')) {
-                    deleteSubPersona(tpl.ownerId, tpl.id);
+                    deleteTemplateFromLibrary(tpl.id);
                     renderTemplateDropdown();
-                    if (tpl.ownerId === mainId) {
-                        const listWrapEl = box.querySelector('#pp-sub-list');
-                        if (listWrapEl) renderSubListItems(listWrapEl, mainId, formEl, nameInput, contentInput);
-                    }
+                    const listWrapEl = box.querySelector('#pp-sub-list');
+                    if (listWrapEl) renderSubListItems(listWrapEl, mainId, formEl, nameInput, contentInput);
                     return;
                 }
+                selectedTemplateId = tpl.id;
                 nameInput.value = tpl.name;
                 contentInput.value = tpl.content;
                 templateMenu.classList.remove('open');
@@ -832,55 +932,32 @@ function renderSubPersonasBox() {
 }
 
 function renderSubListItems(listWrap, mainId, formEl, nameInput, contentInput) {
-    const s = getSettings();
-    const subList = s.subPersonas[mainId] || [];
-    const activeIds = s.activeSubs[mainId] || [];
+    const activeList = getActiveSubList(mainId);
     listWrap.innerHTML = '';
 
-    if (subList.length === 0) {
-        listWrap.innerHTML = '<div style="font-size:12px;opacity:0.65;">当前主人设还没有次设定，点击右上角「+ 新增次设定」添加（勾上的次设定会随主人设原生锁定一起生效）。</div>';
+    if (activeList.length === 0) {
+        listWrap.innerHTML = '<div style="font-size:12px;opacity:0.65;">当前未使用任何次设定，点「+ 新增次设定」添加或从 ▼ 选择。</div>';
         return;
     }
 
-    for (const sub of subList) {
-        const isActive = activeIds.includes(sub.id);
-
+    for (const sub of activeList) {
         const itemEl = document.createElement('div');
-        itemEl.className = `pp-sub-item ${isActive ? 'active' : ''}`;
+        itemEl.className = 'pp-sub-item active';
         itemEl.innerHTML = `
             <div class="pp-sub-item-top">
-                <label class="pp-sub-item-check">
-                    <input type="checkbox" ${isActive ? 'checked' : ''} />
-                    <span>${escapeHtml(sub.name)}</span>
-                </label>
+                <span class="pp-sub-item-check">${escapeHtml(sub.name)}</span>
                 <div style="display:flex;gap:4px;">
                     <button type="button" class="pp-btn pp-edit-sub">编辑</button>
-                    <button type="button" class="pp-btn pp-btn-danger pp-del-sub">删除</button>
+                    <button type="button" class="pp-btn pp-btn-danger pp-del-sub" title="移出当前使用（仍保留在▼模板库）">取消</button>
                 </div>
             </div>
             <div class="pp-sub-item-preview">${escapeHtml(sub.content)}</div>
         `;
 
-        itemEl.querySelector('input[type="checkbox"]').addEventListener('change', (e) => {
-            if (!s.activeSubs[mainId]) s.activeSubs[mainId] = [];
-            if (e.target.checked) {
-                if (!s.activeSubs[mainId].includes(sub.id)) s.activeSubs[mainId].push(sub.id);
-            } else {
-                s.activeSubs[mainId] = s.activeSubs[mainId].filter(id => id !== sub.id);
-            }
-            saveSettings();
-            refreshSubPersonaPrompt();
-            isRendering = true;
-            try {
-                renderSubPersonasBox();
-            } finally {
-                setTimeout(() => { isRendering = false; }, 50);
-            }
-        });
-
         itemEl.querySelector('.pp-edit-sub').addEventListener('click', () => {
             if (!formEl) return;
             editingSubId = sub.id;
+            selectedTemplateId = sub.templateId || null;
             nameInput.value = sub.name;
             contentInput.value = sub.content;
             formEl.classList.add('open');
@@ -888,7 +965,7 @@ function renderSubListItems(listWrap, mainId, formEl, nameInput, contentInput) {
         });
 
         itemEl.querySelector('.pp-del-sub').addEventListener('click', () => {
-            deleteSubPersona(mainId, sub.id);
+            removeActiveSubUsage(mainId, sub.id);
             isRendering = true;
             try {
                 renderSubPersonasBox();

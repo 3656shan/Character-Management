@@ -133,6 +133,8 @@
     background: rgba(255, 255, 255, 0.24);
 }
 
+#user_avatar_block > .avatar-container.pp-card-hidden-by-filter,
+#user_persona_list > .persona_management_item.pp-card-hidden-by-filter,
 .pp-card-hidden-by-filter {
     display: none !important;
 }
