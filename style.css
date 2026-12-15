@@ -48,9 +48,11 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 4px;
-    margin-top: 4px;
+    gap: 5px;
+    margin-top: 6px;
+    padding: 2px 10px 4px 2px;
     width: 100%;
+    box-sizing: border-box;
     position: relative;
 }
 
@@ -58,7 +60,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 1px 7px;
+    padding: 2px 8px;
     font-size: 11px;
     line-height: 1.4;
     border-radius: 10px;
@@ -69,9 +71,9 @@
 
 .pp-tag-remove {
     cursor: pointer;
-    opacity: 0.7;
+    opacity: 0.75;
     font-weight: bold;
-    padding: 0 2px;
+    padding: 0 3px;
 }
 
 .pp-tag-remove:hover {
@@ -83,18 +85,23 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 18px;
-    font-size: 12px;
-    border-radius: 50%;
+    min-width: 28px;
+    height: 24px;
+    padding: 0 8px;
+    font-size: 14px;
+    font-weight: 600;
+    border-radius: 12px;
     cursor: pointer;
-    background: rgba(255, 255, 255, 0.1);
-    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.3));
+    touch-action: manipulation;
+    user-select: none;
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.35));
     color: var(--SmartThemeBodyColor, #eee);
 }
 
-.pp-card-add-tag-btn:hover {
-    background: rgba(255, 255, 255, 0.2);
+.pp-card-add-tag-btn:hover,
+.pp-card-add-tag-btn:active {
+    background: rgba(255, 255, 255, 0.24);
 }
 
 .pp-card-hidden-by-filter {
@@ -111,14 +118,14 @@
 }
 
 .pp-combobox-wrap.pp-compact {
-    max-width: 180px;
+    max-width: 190px;
     margin-top: 4px;
 }
 
 .pp-combobox-input {
     flex: 1;
     min-width: 0;
-    padding: 4px 26px 4px 8px !important;
+    padding: 5px 30px 5px 8px !important;
     font-size: 12px !important;
     border-radius: 6px !important;
     border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2)) !important;
@@ -131,14 +138,15 @@
     right: 4px;
     top: 50%;
     transform: translateY(-50%);
-    width: 20px;
-    height: 20px;
+    width: 24px;
+    height: 24px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    font-size: 10px;
-    opacity: 0.75;
+    touch-action: manipulation;
+    font-size: 11px;
+    opacity: 0.8;
     border-radius: 4px;
     user-select: none;
 }
@@ -170,7 +178,7 @@
 }
 
 .pp-dropdown-item {
-    padding: 5px 8px;
+    padding: 6px 8px;
     font-size: 12px;
     border-radius: 4px;
     cursor: pointer;
@@ -349,13 +357,4 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-}
-
-.pp-lock-badge {
-    font-size: 11px;
-    opacity: 0.85;
-    padding: 2px 6px;
-    border-radius: 4px;
-    background: rgba(46, 139, 87, 0.25);
-    border: 1px solid rgba(46, 139, 87, 0.5);
 }
