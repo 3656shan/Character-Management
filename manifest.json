@@ -1,0 +1,11 @@
+{
+  "display_name": "PersonaPlus (人设标签 & 次设定管理)",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Custom",
+  "version": "1.0.0",
+  "homePage": ""
+}

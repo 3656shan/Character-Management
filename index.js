@@ -1,0 +1,807 @@
+import {
+    eventSource,
+    event_types,
+    saveSettingsDebounced,
+    setExtensionPrompt,
+    extension_prompt_types,
+} from '../../../../script.js';
+import { extension_settings, getContext } from '../../../extensions.js';
+import { power_user } from '../../../power-user.js';
+
+const EXT_NAME = 'personaPlus';
+const PROMPT_KEY = 'persona_plus_sub_prompt';
+
+const DEFAULT_SETTINGS = {
+    tags: {},           // { [avatarId]: string[] }
+    globalTags: [],     // string[]
+    subPersonas: {},    // { [avatarId]: Array<{ id: string, name: string, content: string, updatedAt: number }> }
+    activeSubs: {},     // { [avatarId]: string[] }
+    charLocks: {},      // { [charAvatar]: { mainPersona: string, subIds: string[] } }
+    chatLocks: {},      // { [chatId]: { mainPersona: string, subIds: string[] } }
+    activeFilterTags: [], // string[] | ['__UNTAGGED__']
+};
+
+let isSwitchingPersona = false;
+let editingSubId = null;
+let renderTimer = null;
+
+function getSettings() {
+    if (!extension_settings[EXT_NAME]) {
+        extension_settings[EXT_NAME] = structuredClone(DEFAULT_SETTINGS);
+    }
+    const s = extension_settings[EXT_NAME];
+    for (const key of Object.keys(DEFAULT_SETTINGS)) {
+        if (s[key] === undefined) {
+            s[key] = structuredClone(DEFAULT_SETTINGS[key]);
+        }
+    }
+    return s;
+}
+
+function saveSettings() {
+    saveSettingsDebounced();
+}
+
+function generateId() {
+    return 'sub_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+}
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * 获取当前选中的主人设 ID（即头像文件名）
+ */
+function getCurrentMainPersonaId() {
+    const selected = document.querySelector('#user_persona_list .persona_management_item.selected, #user_persona_list [data-avatar-id].selected');
+    if (selected) {
+        const id = selected.getAttribute('data-avatar-id') || selected.dataset.avatarId;
+        if (id) return id;
+    }
+    if (power_user?.default_persona) {
+        return power_user.default_persona;
+    }
+    const ctx = getContext();
+    return ctx?.userAvatar || '';
+}
+
+function getPersonaDisplayName(avatarId) {
+    if (!avatarId) return '未命名人设';
+    if (power_user?.personas && power_user.personas[avatarId]) {
+        return power_user.personas[avatarId];
+    }
+    return avatarId.replace(/\.[^/.]+$/, '');
+}
+
+function getCurrentCharAvatar() {
+    const ctx = getContext();
+    if (ctx?.characterId !== undefined && ctx?.characters?.[ctx.characterId]) {
+        return ctx.characters[ctx.characterId].avatar || '';
+    }
+    return '';
+}
+
+function getCurrentChatIdSafe() {
+    const ctx = getContext();
+    return ctx?.chatId || '';
+}
+
+/**
+ * 切换 ST 当前激活的主人设（通过触发原版列表项点击，兼容性最佳）
+ */
+function switchMainPersona(avatarId) {
+    if (!avatarId) return false;
+    const currentId = getCurrentMainPersonaId();
+    if (currentId === avatarId) return true;
+
+    const items = document.querySelectorAll('#user_persona_list .persona_management_item, #user_persona_list [data-avatar-id]');
+    for (const el of items) {
+        const id = el.getAttribute('data-avatar-id') || el.dataset.avatarId;
+        if (id === avatarId) {
+            isSwitchingPersona = true;
+            el.click();
+            setTimeout(() => { isSwitchingPersona = false; }, 150);
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 将当前激活的次设定同步注入到 Prompt
+ */
+function refreshSubPersonaPrompt() {
+    const s = getSettings();
+    const mainId = getCurrentMainPersonaId();
+    if (!mainId) {
+        setExtensionPrompt(PROMPT_KEY, '', extension_prompt_types.IN_PROMPT, 0);
+        return;
+    }
+
+    const activeIds = s.activeSubs[mainId] || [];
+    const list = s.subPersonas[mainId] || [];
+    const activeTexts = list
+        .filter(item => activeIds.includes(item.id) && item.content?.trim())
+        .map(item => item.content.trim());
+
+    if (activeTexts.length === 0) {
+        setExtensionPrompt(PROMPT_KEY, '', extension_prompt_types.IN_PROMPT, 0);
+    } else {
+        const combined = `[Supplemental Persona Details]\n${activeTexts.join('\n')}`;
+        setExtensionPrompt(PROMPT_KEY, combined, extension_prompt_types.IN_PROMPT, 0);
+    }
+}
+
+/* =========================================================
+ * 标签逻辑
+ * ========================================================= */
+
+function addTagToPersona(avatarId, rawTag) {
+    const tag = (rawTag || '').trim();
+    if (!avatarId || !tag) return false;
+
+    const s = getSettings();
+    if (!s.tags[avatarId]) s.tags[avatarId] = [];
+    if (!s.tags[avatarId].includes(tag)) {
+        s.tags[avatarId].push(tag);
+    }
+    if (!s.globalTags.includes(tag)) {
+        s.globalTags.push(tag);
+    }
+    saveSettings();
+    syncAllTagViews();
+    return true;
+}
+
+function removeTagFromPersona(avatarId, tag) {
+    const s = getSettings();
+    if (!s.tags[avatarId]) return;
+    s.tags[avatarId] = s.tags[avatarId].filter(t => t !== tag);
+    if (s.tags[avatarId].length === 0) {
+        delete s.tags[avatarId];
+    }
+    saveSettings();
+    syncAllTagViews();
+}
+
+/**
+ * 创建可复用的「输入框(回车保存) + 右侧小三角▼(选择已有标签)」控件
+ */
+function createTagCombobox(avatarId, isCompact = false) {
+    const wrap = document.createElement('div');
+    wrap.className = `pp-combobox-wrap ${isCompact ? 'pp-compact' : ''}`;
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'pp-combobox-input';
+    input.placeholder = '输入标签按回车，或点▼选择';
+
+    const arrow = document.createElement('span');
+    arrow.className = 'pp-combobox-arrow';
+    arrow.textContent = '▼';
+    arrow.title = '选择已有标签';
+
+    const menu = document.createElement('div');
+    menu.className = 'pp-dropdown-menu';
+
+    function renderDropdown() {
+        const s = getSettings();
+        const existing = s.tags[avatarId] || [];
+        const available = s.globalTags.filter(t => !existing.includes(t));
+        menu.innerHTML = '';
+
+        if (available.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'pp-dropdown-empty';
+            empty.textContent = s.globalTags.length === 0 ? '暂无历史标签，请直接输入回车' : '所有已有标签均已添加';
+            menu.appendChild(empty);
+            return;
+        }
+
+        for (const tag of available) {
+            const item = document.createElement('div');
+            item.className = 'pp-dropdown-item';
+            item.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-dropdown-item-meta">+ 添加</span>`;
+            item.addEventListener('click', (e) => {
+                e.stopPropagation();
+                addTagToPersona(avatarId, tag);
+                menu.classList.remove('open');
+            });
+            menu.appendChild(item);
+        }
+    }
+
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (addTagToPersona(avatarId, input.value)) {
+                input.value = '';
+            }
+        }
+    });
+
+    arrow.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = menu.classList.contains('open');
+        closeAllDropdowns();
+        if (!isOpen) {
+            renderDropdown();
+            menu.classList.add('open');
+        }
+    });
+
+    wrap.appendChild(input);
+    wrap.appendChild(arrow);
+    wrap.appendChild(menu);
+    return wrap;
+}
+
+function closeAllDropdowns() {
+    document.querySelectorAll('.pp-dropdown-menu.open').forEach(el => el.classList.remove('open'));
+}
+
+/* =========================================================
+ * 列表区渲染：顶部标签筛选栏 + 卡片直显标签
+ * ========================================================= */
+
+function renderFilterBar() {
+    const listEl = document.getElementById('user_persona_list');
+    if (!listEl) return;
+
+    let bar = document.getElementById('pp-tag-filter-bar');
+    if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'pp-tag-filter-bar';
+        bar.className = 'pp-tag-filter-bar';
+        listEl.parentNode.insertBefore(bar, listEl);
+    }
+
+    const s = getSettings();
+    const active = s.activeFilterTags || [];
+
+    bar.innerHTML = '<span class="pp-filter-label">标签筛选:</span>';
+
+    const allChip = document.createElement('span');
+    allChip.className = `pp-filter-chip ${active.length === 0 ? 'active' : ''}`;
+    allChip.textContent = '全部';
+    allChip.addEventListener('click', () => {
+        s.activeFilterTags = [];
+        saveSettings();
+        renderFilterBar();
+        applyListFilter();
+    });
+    bar.appendChild(allChip);
+
+    const untaggedChip = document.createElement('span');
+    untaggedChip.className = `pp-filter-chip ${active.includes('__UNTAGGED__') ? 'active' : ''}`;
+    untaggedChip.textContent = '无标签';
+    untaggedChip.addEventListener('click', () => {
+        if (active.includes('__UNTAGGED__')) {
+            s.activeFilterTags = [];
+        } else {
+            s.activeFilterTags = ['__UNTAGGED__'];
+        }
+        saveSettings();
+        renderFilterBar();
+        applyListFilter();
+    });
+    bar.appendChild(untaggedChip);
+
+    for (const tag of s.globalTags) {
+        const chip = document.createElement('span');
+        chip.className = `pp-filter-chip ${active.includes(tag) ? 'active' : ''}`;
+        chip.textContent = tag;
+        chip.addEventListener('click', () => {
+            let next = active.filter(t => t !== '__UNTAGGED__');
+            if (next.includes(tag)) {
+                next = next.filter(t => t !== tag);
+            } else {
+                next.push(tag);
+            }
+            s.activeFilterTags = next;
+            saveSettings();
+            renderFilterBar();
+            applyListFilter();
+        });
+        bar.appendChild(chip);
+    }
+}
+
+function applyListFilter() {
+    const s = getSettings();
+    const active = s.activeFilterTags || [];
+    const items = document.querySelectorAll('#user_persona_list .persona_management_item, #user_persona_list [data-avatar-id]');
+
+    items.forEach(card => {
+        const avatarId = card.getAttribute('data-avatar-id') || card.dataset.avatarId;
+        if (!avatarId || active.length === 0) {
+            card.classList.remove('pp-card-hidden-by-filter');
+            return;
+        }
+        const cardTags = s.tags[avatarId] || [];
+        if (active.includes('__UNTAGGED__')) {
+            card.classList.toggle('pp-card-hidden-by-filter', cardTags.length > 0);
+            return;
+        }
+        const matched = active.every(t => cardTags.includes(t));
+        card.classList.toggle('pp-card-hidden-by-filter', !matched);
+    });
+}
+
+function renderCardsTags() {
+    const s = getSettings();
+    const items = document.querySelectorAll('#user_persona_list .persona_management_item, #user_persona_list [data-avatar-id]');
+
+    items.forEach(card => {
+        const avatarId = card.getAttribute('data-avatar-id') || card.dataset.avatarId;
+        if (!avatarId) return;
+
+        let wrap = card.querySelector('.pp-card-tags-wrap');
+        if (!wrap) {
+            wrap = document.createElement('div');
+            wrap.className = 'pp-card-tags-wrap';
+            card.appendChild(wrap);
+        }
+
+        const wasInputOpen = wrap.dataset.inputOpen === 'true';
+        wrap.innerHTML = '';
+
+        const cardTags = s.tags[avatarId] || [];
+        for (const tag of cardTags) {
+            const chip = document.createElement('span');
+            chip.className = 'pp-tag-chip';
+            chip.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-tag-remove" title="移除标签">×</span>`;
+            chip.querySelector('.pp-tag-remove').addEventListener('click', (e) => {
+                e.stopPropagation();
+                removeTagFromPersona(avatarId, tag);
+            });
+            wrap.appendChild(chip);
+        }
+
+        const addBtn = document.createElement('span');
+        addBtn.className = 'pp-card-add-tag-btn';
+        addBtn.textContent = wasInputOpen ? '−' : '+';
+        addBtn.title = '在此人设添加标签';
+        addBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            wrap.dataset.inputOpen = wrap.dataset.inputOpen === 'true' ? 'false' : 'true';
+            renderCardsTags();
+            if (wrap.dataset.inputOpen === 'true') {
+                wrap.querySelector('.pp-combobox-input')?.focus();
+            }
+        });
+        wrap.appendChild(addBtn);
+
+        if (wasInputOpen) {
+            const combo = createTagCombobox(avatarId, true);
+            wrap.appendChild(combo);
+        }
+    });
+
+    applyListFilter();
+}
+
+function syncAllTagViews() {
+    renderFilterBar();
+    renderCardsTags();
+    renderDetailTagsBox();
+}
+
+/* =========================================================
+ * 详情页渲染：标签管理 + 次设定管理与绑定
+ * ========================================================= */
+
+function renderDetailTagsBox() {
+    const descEl = document.getElementById('persona_description');
+    if (!descEl) return;
+
+    const mainId = getCurrentMainPersonaId();
+    let box = document.getElementById('pp-detail-tags-box');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'pp-detail-tags-box';
+        box.className = 'pp-detail-box';
+        descEl.parentNode.insertBefore(box, descEl);
+    }
+
+    if (!mainId) {
+        box.style.display = 'none';
+        return;
+    }
+    box.style.display = 'block';
+
+    const s = getSettings();
+    const currentTags = s.tags[mainId] || [];
+
+    box.innerHTML = `
+        <div class="pp-detail-header">
+            <span class="pp-detail-title">🏷️ 人设标签 (${escapeHtml(getPersonaDisplayName(mainId))})</span>
+        </div>
+        <div class="pp-detail-tags-list"></div>
+    `;
+
+    const listWrap = box.querySelector('.pp-detail-tags-list');
+    if (currentTags.length === 0) {
+        const empty = document.createElement('span');
+        empty.style.cssText = 'font-size:12px;opacity:0.6;';
+        empty.textContent = '暂无标签';
+        listWrap.appendChild(empty);
+    } else {
+        for (const tag of currentTags) {
+            const chip = document.createElement('span');
+            chip.className = 'pp-tag-chip';
+            chip.innerHTML = `<span>${escapeHtml(tag)}</span><span class="pp-tag-remove" title="移除标签">×</span>`;
+            chip.querySelector('.pp-tag-remove').addEventListener('click', () => {
+                removeTagFromPersona(mainId, tag);
+            });
+            listWrap.appendChild(chip);
+        }
+    }
+
+    box.appendChild(createTagCombobox(mainId, false));
+}
+
+/**
+ * 收集所有主人设下的历史次设定，用于跨主人设复用下拉框
+ */
+function getAllSubPersonaTemplates() {
+    const s = getSettings();
+    const templates = [];
+    for (const [ownerId, list] of Object.entries(s.subPersonas || {})) {
+        const ownerName = getPersonaDisplayName(ownerId);
+        for (const sub of list) {
+            templates.push({
+                ownerId,
+                ownerName,
+                id: sub.id,
+                name: sub.name,
+                content: sub.content,
+            });
+        }
+    }
+    return templates;
+}
+
+function renderSubPersonasBox() {
+    const descEl = document.getElementById('persona_description');
+    if (!descEl) return;
+
+    const mainId = getCurrentMainPersonaId();
+    let box = document.getElementById('pp-subpersona-box');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'pp-subpersona-box';
+        box.className = 'pp-detail-box';
+        descEl.parentNode.insertBefore(box, descEl.nextSibling);
+    }
+
+    if (!mainId) {
+        box.style.display = 'none';
+        return;
+    }
+    box.style.display = 'block';
+
+    const s = getSettings();
+    const subList = s.subPersonas[mainId] || [];
+    const activeIds = s.activeSubs[mainId] || [];
+    const charAvatar = getCurrentCharAvatar();
+    const chatId = getCurrentChatIdSafe();
+    const charLock = charAvatar ? s.charLocks[charAvatar] : null;
+    const chatLock = chatId ? s.chatLocks[chatId] : null;
+
+    box.innerHTML = `
+        <div class="pp-detail-header">
+            <span class="pp-detail-title">🧩 次设定补充 (${escapeHtml(getPersonaDisplayName(mainId))})</span>
+            <button type="button" class="pp-btn pp-btn-primary" id="pp-add-sub-btn">+ 新增次设定</button>
+        </div>
+
+        <div class="pp-sub-form" id="pp-sub-form">
+            <div class="pp-combobox-wrap">
+                <input type="text" id="pp-sub-name-input" class="pp-combobox-input" placeholder="次设定名称（如：18岁-运动系），或点▼复用已有次设定" />
+                <span class="pp-combobox-arrow" id="pp-sub-template-arrow" title="从写过的次设定中选择填充">▼</span>
+                <div class="pp-dropdown-menu" id="pp-sub-template-menu"></div>
+            </div>
+            <textarea id="pp-sub-content-input" class="pp-sub-textarea" placeholder="写下针对特定角色或剧情的次设定补充（不会修改主人设本身）..."></textarea>
+            <div class="pp-sub-form-actions">
+                <button type="button" class="pp-btn" id="pp-sub-cancel-btn">取消</button>
+                <button type="button" class="pp-btn pp-btn-primary" id="pp-sub-save-btn">保存次设定</button>
+            </div>
+        </div>
+
+        <div class="pp-sub-list" id="pp-sub-list"></div>
+    `;
+
+    const formEl = box.querySelector('#pp-sub-form');
+    const nameInput = box.querySelector('#pp-sub-name-input');
+    const contentInput = box.querySelector('#pp-sub-content-input');
+    const templateArrow = box.querySelector('#pp-sub-template-arrow');
+    const templateMenu = box.querySelector('#pp-sub-template-menu');
+
+    box.querySelector('#pp-add-sub-btn').addEventListener('click', () => {
+        editingSubId = null;
+        nameInput.value = '';
+        contentInput.value = '';
+        formEl.classList.toggle('open');
+        if (formEl.classList.contains('open')) {
+            nameInput.focus();
+        }
+    });
+
+    box.querySelector('#pp-sub-cancel-btn').addEventListener('click', () => {
+        editingSubId = null;
+        formEl.classList.remove('open');
+    });
+
+    box.querySelector('#pp-sub-save-btn').addEventListener('click', () => {
+        const name = nameInput.value.trim();
+        const content = contentInput.value.trim();
+        if (!name || !content) {
+            alert('请填写次设定名称和补充内容');
+            return;
+        }
+        if (!s.subPersonas[mainId]) s.subPersonas[mainId] = [];
+
+        if (editingSubId) {
+            const target = s.subPersonas[mainId].find(x => x.id === editingSubId);
+            if (target) {
+                target.name = name;
+                target.content = content;
+                target.updatedAt = Date.now();
+            }
+        } else {
+            const newId = generateId();
+            s.subPersonas[mainId].push({
+                id: newId,
+                name,
+                content,
+                updatedAt: Date.now(),
+            });
+            // 新建后默认勾选启用，方便直接绑定或使用
+            if (!s.activeSubs[mainId]) s.activeSubs[mainId] = [];
+            s.activeSubs[mainId].push(newId);
+        }
+
+        editingSubId = null;
+        saveSettings();
+        refreshSubPersonaPrompt();
+        renderSubPersonasBox();
+    });
+
+    // 跨主人设次设定下拉填充
+    templateArrow.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = templateMenu.classList.contains('open');
+        closeAllDropdowns();
+        if (isOpen) return;
+
+        const templates = getAllSubPersonaTemplates();
+        templateMenu.innerHTML = '';
+        if (templates.length === 0) {
+            templateMenu.innerHTML = '<div class="pp-dropdown-empty">还没有写过任何次设定</div>';
+        } else {
+            for (const tpl of templates) {
+                const item = document.createElement('div');
+                item.className = 'pp-dropdown-item';
+                item.innerHTML = `
+                    <span>${escapeHtml(tpl.name)}</span>
+                    <span class="pp-dropdown-item-meta">[${escapeHtml(tpl.ownerName)}]</span>
+                `;
+                item.title = tpl.content;
+                item.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    nameInput.value = tpl.name;
+                    contentInput.value = tpl.content;
+                    templateMenu.classList.remove('open');
+                });
+                templateMenu.appendChild(item);
+            }
+        }
+        templateMenu.classList.add('open');
+    });
+
+    // 渲染已有次设定列表
+    const listWrap = box.querySelector('#pp-sub-list');
+    if (subList.length === 0) {
+        listWrap.innerHTML = '<div style="font-size:12px;opacity:0.65;">当前主人设还没有次设定，点击右上角「+ 新增次设定」添加。</div>';
+        return;
+    }
+
+    for (const sub of subList) {
+        const isActive = activeIds.includes(sub.id);
+        const isCharLocked = charLock?.mainPersona === mainId && charLock?.subIds?.includes(sub.id);
+        const isChatLocked = chatLock?.mainPersona === mainId && chatLock?.subIds?.includes(sub.id);
+
+        const itemEl = document.createElement('div');
+        itemEl.className = `pp-sub-item ${isActive ? 'active' : ''}`;
+        itemEl.innerHTML = `
+            <div class="pp-sub-item-top">
+                <label class="pp-sub-item-check">
+                    <input type="checkbox" ${isActive ? 'checked' : ''} />
+                    <span>${escapeHtml(sub.name)}</span>
+                </label>
+                <div style="display:flex;gap:4px;">
+                    <button type="button" class="pp-btn pp-edit-sub">编辑</button>
+                    <button type="button" class="pp-btn pp-del-sub">删除</button>
+                </div>
+            </div>
+            <div class="pp-sub-item-preview">${escapeHtml(sub.content)}</div>
+            <div class="pp-sub-item-actions">
+                ${charAvatar ? `<button type="button" class="pp-btn pp-lock-char ${isCharLocked ? 'pp-btn-locked' : ''}">${isCharLocked ? '🔒 已绑当前角色' : '🔒 绑当前角色(含主设)'}</button>` : ''}
+                ${chatId ? `<button type="button" class="pp-btn pp-lock-chat ${isChatLocked ? 'pp-btn-locked' : ''}">${isChatLocked ? '💬 已绑当前聊天' : '💬 绑当前聊天(含主设)'}</button>` : ''}
+            </div>
+        `;
+
+        // 启用开关
+        itemEl.querySelector('input[type="checkbox"]').addEventListener('change', (e) => {
+            if (!s.activeSubs[mainId]) s.activeSubs[mainId] = [];
+            if (e.target.checked) {
+                if (!s.activeSubs[mainId].includes(sub.id)) s.activeSubs[mainId].push(sub.id);
+            } else {
+                s.activeSubs[mainId] = s.activeSubs[mainId].filter(id => id !== sub.id);
+            }
+            saveSettings();
+            refreshSubPersonaPrompt();
+            renderSubPersonasBox();
+        });
+
+        // 编辑
+        itemEl.querySelector('.pp-edit-sub').addEventListener('click', () => {
+            editingSubId = sub.id;
+            nameInput.value = sub.name;
+            contentInput.value = sub.content;
+            formEl.classList.add('open');
+            nameInput.focus();
+        });
+
+        // 删除
+        itemEl.querySelector('.pp-del-sub').addEventListener('click', () => {
+            s.subPersonas[mainId] = (s.subPersonas[mainId] || []).filter(x => x.id !== sub.id);
+            s.activeSubs[mainId] = (s.activeSubs[mainId] || []).filter(id => id !== sub.id);
+            // 清理锁定引用
+            for (const [k, v] of Object.entries(s.charLocks)) {
+                if (v.mainPersona === mainId) {
+                    v.subIds = v.subIds.filter(id => id !== sub.id);
+                    if (v.subIds.length === 0) delete s.charLocks[k];
+                }
+            }
+            for (const [k, v] of Object.entries(s.chatLocks)) {
+                if (v.mainPersona === mainId) {
+                    v.subIds = v.subIds.filter(id => id !== sub.id);
+                    if (v.subIds.length === 0) delete s.chatLocks[k];
+                }
+            }
+            saveSettings();
+            refreshSubPersonaPrompt();
+            renderSubPersonasBox();
+        });
+
+        // 绑定到当前 Char（默认带上主人设）
+        const lockCharBtn = itemEl.querySelector('.pp-lock-char');
+        if (lockCharBtn && charAvatar) {
+            lockCharBtn.addEventListener('click', () => {
+                if (isCharLocked) {
+                    const nextSubs = charLock.subIds.filter(id => id !== sub.id);
+                    if (nextSubs.length === 0) delete s.charLocks[charAvatar];
+                    else s.charLocks[charAvatar].subIds = nextSubs;
+                } else {
+                    const prev = s.charLocks[charAvatar];
+                    const nextSubs = prev?.mainPersona === mainId
+                        ? Array.from(new Set([...prev.subIds, sub.id]))
+                        : [sub.id];
+                    s.charLocks[charAvatar] = { mainPersona: mainId, subIds: nextSubs };
+                    // 同步启用
+                    if (!s.activeSubs[mainId]) s.activeSubs[mainId] = [];
+                    if (!s.activeSubs[mainId].includes(sub.id)) s.activeSubs[mainId].push(sub.id);
+                }
+                saveSettings();
+                refreshSubPersonaPrompt();
+                renderSubPersonasBox();
+            });
+        }
+
+        // 绑定到当前 Chat（默认带上主人设）
+        const lockChatBtn = itemEl.querySelector('.pp-lock-chat');
+        if (lockChatBtn && chatId) {
+            lockChatBtn.addEventListener('click', () => {
+                if (isChatLocked) {
+                    const nextSubs = chatLock.subIds.filter(id => id !== sub.id);
+                    if (nextSubs.length === 0) delete s.chatLocks[chatId];
+                    else s.chatLocks[chatId].subIds = nextSubs;
+                } else {
+                    const prev = s.chatLocks[chatId];
+                    const nextSubs = prev?.mainPersona === mainId
+                        ? Array.from(new Set([...prev.subIds, sub.id]))
+                        : [sub.id];
+                    s.chatLocks[chatId] = { mainPersona: mainId, subIds: nextSubs };
+                    if (!s.activeSubs[mainId]) s.activeSubs[mainId] = [];
+                    if (!s.activeSubs[mainId].includes(sub.id)) s.activeSubs[mainId].push(sub.id);
+                }
+                saveSettings();
+                refreshSubPersonaPrompt();
+                renderSubPersonasBox();
+            });
+        }
+
+        listWrap.appendChild(itemEl);
+    }
+}
+
+/* =========================================================
+ * 对话切换自动恢复 & DOM 监听
+ * ========================================================= */
+
+function applyLockOnChatChange() {
+    const s = getSettings();
+    const chatId = getCurrentChatIdSafe();
+    const charAvatar = getCurrentCharAvatar();
+
+    const lock = (chatId && s.chatLocks[chatId]) || (charAvatar && s.charLocks[charAvatar]) || null;
+    if (lock && lock.mainPersona) {
+        switchMainPersona(lock.mainPersona);
+        s.activeSubs[lock.mainPersona] = [...(lock.subIds || [])];
+        saveSettings();
+    }
+
+    setTimeout(() => {
+        refreshSubPersonaPrompt();
+        renderDetailTagsBox();
+        renderSubPersonasBox();
+    }, 100);
+}
+
+function scheduleUIRefresh() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(() => {
+        renderFilterBar();
+        renderCardsTags();
+        renderDetailTagsBox();
+        renderSubPersonasBox();
+    }, 60);
+}
+
+jQuery(async () => {
+    getSettings();
+
+    // 点击空白处关闭所有下拉框
+    document.addEventListener('click', closeAllDropdowns);
+
+    // 监听人设列表与编辑区变化
+    const observer = new MutationObserver(() => {
+        if (isSwitchingPersona) return;
+        scheduleUIRefresh();
+    });
+
+    const targetNode = document.getElementById('user_persona_list')?.parentElement || document.body;
+    observer.observe(targetNode, { childList: true, subtree: true });
+
+    // 点击人设列表卡片时刷新详情区与 Prompt
+    document.addEventListener('click', (e) => {
+        const card = e.target.closest('#user_persona_list .persona_management_item, #user_persona_list [data-avatar-id]');
+        if (card) {
+            setTimeout(() => {
+                refreshSubPersonaPrompt();
+                renderDetailTagsBox();
+                renderSubPersonasBox();
+            }, 80);
+        }
+    });
+
+    // 监听聊天/角色切换，自动恢复「主人设 + 次设定」绑定
+    eventSource.on(event_types.CHAT_CHANGED, applyLockOnChatChange);
+
+    // 每次生成前确保次设定 Prompt 最新
+    eventSource.on(event_types.GENERATION_STARTED, () => {
+        refreshSubPersonaPrompt();
+    });
+
+    scheduleUIRefresh();
+    refreshSubPersonaPrompt();
+});
