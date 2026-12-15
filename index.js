@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS = {
 };
 
 let isSwitchingPersona = false;
+let isRendering = false;
 let editingSubId = null;
 let renderTimer = null;
 
@@ -54,6 +55,14 @@ function escapeHtml(str) {
         .replace(/'/g, '&#39;');
 }
 
+function isFocusInsidePluginInput() {
+    const active = document.activeElement;
+    if (!active) return false;
+    const isInput = active.tagName === 'INPUT' || active.tagName === 'TEXTAREA';
+    if (!isInput) return false;
+    return Boolean(active.closest('.pp-detail-box, .pp-card-tags-wrap, .pp-tag-filter-bar'));
+}
+
 /* =========================================================
  * DOM 选择器兼容层 (适配 SillyTavern 1.18 ~ 1.19+)
  * ========================================================= */
@@ -84,9 +93,6 @@ function getPersonaDescriptionEl() {
         || document.querySelector('textarea[name="persona_description"]');
 }
 
-/**
- * 获取当前选中的主人设 ID（即头像文件名）
- */
 function getCurrentMainPersonaId() {
     const container = getPersonaListContainer();
     if (container) {
@@ -131,9 +137,6 @@ function getCurrentChatIdSafe() {
     return ctx?.chatId || '';
 }
 
-/**
- * 切换 ST 当前激活的主人设（通过触发原版列表项点击，兼容性最佳）
- */
 function switchMainPersona(avatarId) {
     if (!avatarId) return false;
     const currentId = getCurrentMainPersonaId();
@@ -151,9 +154,6 @@ function switchMainPersona(avatarId) {
     return false;
 }
 
-/**
- * 将当前激活的次设定同步注入到 Prompt
- */
 function refreshSubPersonaPrompt() {
     const s = getSettings();
     const mainId = getCurrentMainPersonaId();
@@ -208,9 +208,6 @@ function removeTagFromPersona(avatarId, tag) {
     syncAllTagViews();
 }
 
-/**
- * 创建可复用的「输入框(回车保存) + 右侧小三角▼(选择已有标签)」控件
- */
 function createTagCombobox(avatarId, isCompact = false) {
     const wrap = document.createElement('div');
     wrap.className = `pp-combobox-wrap ${isCompact ? 'pp-compact' : ''}`;
@@ -389,6 +386,11 @@ function renderCardsTags() {
             card.appendChild(wrap);
         }
 
+        // 如果当前用户正在这个卡片的输入框里打字，不要重绘它
+        if (document.activeElement && wrap.contains(document.activeElement)) {
+            return;
+        }
+
         const wasInputOpen = wrap.dataset.inputOpen === 'true';
         wrap.innerHTML = '';
 
@@ -411,7 +413,12 @@ function renderCardsTags() {
         addBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             wrap.dataset.inputOpen = wrap.dataset.inputOpen === 'true' ? 'false' : 'true';
-            renderCardsTags();
+            isRendering = true;
+            try {
+                renderCardsTags();
+            } finally {
+                setTimeout(() => { isRendering = false; }, 50);
+            }
             if (wrap.dataset.inputOpen === 'true') {
                 wrap.querySelector('.pp-combobox-input')?.focus();
             }
@@ -428,9 +435,14 @@ function renderCardsTags() {
 }
 
 function syncAllTagViews() {
-    renderFilterBar();
-    renderCardsTags();
-    renderDetailTagsBox();
+    isRendering = true;
+    try {
+        renderFilterBar();
+        renderCardsTags();
+        renderDetailTagsBox();
+    } finally {
+        setTimeout(() => { isRendering = false; }, 50);
+    }
 }
 
 /* =========================================================
@@ -441,8 +453,13 @@ function renderDetailTagsBox() {
     const descEl = getPersonaDescriptionEl();
     if (!descEl || !descEl.parentNode) return;
 
+    const existingBox = document.getElementById('pp-detail-tags-box');
+    if (existingBox && document.activeElement && existingBox.contains(document.activeElement)) {
+        return;
+    }
+
     const mainId = getCurrentMainPersonaId();
-    let box = document.getElementById('pp-detail-tags-box');
+    let box = existingBox;
     if (!box) {
         box = document.createElement('div');
         box.id = 'pp-detail-tags-box';
@@ -509,8 +526,13 @@ function renderSubPersonasBox() {
     const descEl = getPersonaDescriptionEl();
     if (!descEl || !descEl.parentNode) return;
 
+    const existingBox = document.getElementById('pp-subpersona-box');
+    if (existingBox && document.activeElement && existingBox.contains(document.activeElement)) {
+        return;
+    }
+
     const mainId = getCurrentMainPersonaId();
-    let box = document.getElementById('pp-subpersona-box');
+    let box = existingBox;
     if (!box) {
         box = document.createElement('div');
         box.id = 'pp-subpersona-box';
@@ -606,7 +628,12 @@ function renderSubPersonasBox() {
         editingSubId = null;
         saveSettings();
         refreshSubPersonaPrompt();
-        renderSubPersonasBox();
+        isRendering = true;
+        try {
+            renderSubPersonasBox();
+        } finally {
+            setTimeout(() => { isRendering = false; }, 50);
+        }
     });
 
     templateArrow.addEventListener('click', (e) => {
@@ -777,18 +804,24 @@ function applyLockOnChatChange() {
 
     setTimeout(() => {
         refreshSubPersonaPrompt();
-        renderDetailTagsBox();
-        renderSubPersonasBox();
+        scheduleUIRefresh();
     }, 100);
 }
 
 function scheduleUIRefresh() {
+    if (isFocusInsidePluginInput()) return;
     clearTimeout(renderTimer);
     renderTimer = setTimeout(() => {
-        renderFilterBar();
-        renderCardsTags();
-        renderDetailTagsBox();
-        renderSubPersonasBox();
+        if (isFocusInsidePluginInput()) return;
+        isRendering = true;
+        try {
+            renderFilterBar();
+            renderCardsTags();
+            renderDetailTagsBox();
+            renderSubPersonasBox();
+        } finally {
+            setTimeout(() => { isRendering = false; }, 50);
+        }
     }, 80);
 }
 
@@ -796,15 +829,20 @@ jQuery(async () => {
     console.log('[PersonaPlus] 插件已加载');
     getSettings();
 
-    document.addEventListener('click', closeAllDropdowns);
+    document.addEventListener('click', (e) => {
+        if (!e.target.closest('.pp-combobox-wrap')) {
+            closeAllDropdowns();
+        }
+    });
 
     const observer = new MutationObserver((mutations) => {
-        if (isSwitchingPersona) return;
+        if (isSwitchingPersona || isRendering || isFocusInsidePluginInput()) return;
         const container = getPersonaListContainer();
         if (!container) return;
-        const touched = mutations.some(m =>
-            container.contains(m.target) || m.target === container || m.target.id === 'persona-management-block'
-        );
+        const touched = mutations.some(m => {
+            if (m.target?.closest?.('.pp-detail-box, .pp-card-tags-wrap, .pp-tag-filter-bar')) return false;
+            return container.contains(m.target) || m.target === container || m.target.id === 'persona-management-block';
+        });
         if (touched) {
             scheduleUIRefresh();
         }
@@ -813,6 +851,9 @@ jQuery(async () => {
     observer.observe(document.body, { childList: true, subtree: true });
 
     document.addEventListener('click', (e) => {
+        // 如果点击的是插件自己的元素，不要触发列表重绘
+        if (e.target.closest('.pp-card-tags-wrap, .pp-detail-box, .pp-tag-filter-bar')) return;
+
         const card = e.target.closest('#user_avatar_block .avatar-container, #user_persona_list .persona_management_item, #persona-management-button');
         if (card) {
             setTimeout(() => {
